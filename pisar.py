@@ -25,10 +25,14 @@ import uuid
 import zipfile
 import zlib
 import subprocess
+import shutil
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from PyQt5.QtCore import Qt, QSize, QUrl, QByteArray, QBuffer, QIODevice, QSettings, pyqtSignal
+from PyQt5.QtCore import (
+    Qt, QSize, QUrl, QByteArray, QBuffer, QIODevice, QSettings, pyqtSignal,
+    QTimer, QThread, QStandardPaths
+)
 from PyQt5.QtGui import (
     QColor, QFont, QIcon, QImage, QKeySequence,
     QPainter, QPen, QBrush, QTextCharFormat, QTextBlockFormat, QTextCursor,
@@ -41,6 +45,8 @@ from PyQt5.QtWidgets import (
     QProgressDialog, QFrame, QStyle, QMenu, QSizePolicy
 )
 from PyQt5.QtPrintSupport import QPrinter, QPrintDialog
+
+from pisar_google_drive import GoogleDriveClient, DriveVersionConflict
 
 
 # =============================================================================
@@ -114,7 +120,7 @@ BINARY_HEADER_SIZE = 14  # 8-byte magic + uint16 version + uint32 metadata lengt
 
 
 APP_NAME = "Písař"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 APP_ID = "pisar"
 APP_DESCRIPTION = "Textový editor ze sady VLČR Kancelář"
 META_FILENAME = "metadata.json"
@@ -310,7 +316,10 @@ def read_vlcr_document(path: str) -> Tuple[str, Dict[str, bytes], dict]:
 
 
 def write_vlcr_document(path: str, html: str, assets: Dict[str, bytes], title: str,
-                        created: Optional[str] = None) -> dict:
+                        created: Optional[str] = None,
+                        drive_file_id: Optional[str] = None,
+                        drive_version: Optional[str] = None,
+                        cloud_sync_pending: bool = False) -> dict:
     """Zapíše dokument do vlastního binárního formátu VLCRPISR (nikoli ZIP/HTML)."""
     path = os.path.abspath(path)
     if not path.lower().endswith(".vlcr"):
@@ -329,6 +338,10 @@ def write_vlcr_document(path: str, html: str, assets: Dict[str, bytes], title: s
         "modified": _now_iso(),
         "content_encoding": "zlib+json",
         "generator": f"{APP_NAME} {APP_VERSION}",
+        # Identita vzdáleného souboru se ukládá i lokálně, aby vazba přežila restart.
+        "drive_file_id": drive_file_id,
+        "drive_version": str(drive_version) if drive_version is not None else None,
+        "cloud_sync_pending": bool(cloud_sync_pending),
     }
 
     meta_raw = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -472,6 +485,12 @@ class DocumentTab(QWidget):
         self.created: Optional[str] = None
         self.assets: Dict[str, bytes] = {}
         self.title = "Nepojmenovaný dokument"
+        self.drive_file_id: Optional[str] = None
+        self.drive_version: Optional[str] = None
+        self.cloud_sync_pending = False
+        self._edit_revision = 0
+        self._cloud_sync_inflight = False
+        self._remote_conflict_version: Optional[str] = None
         self._loading = False
 
         outer = QVBoxLayout(self)
@@ -527,20 +546,30 @@ class DocumentTab(QWidget):
             self.created = meta.get("created")
             self.title = next((meta.get(k) for k in TITLE_META_KEYS if isinstance(meta.get(k), str)),
                               Path(path).stem)
+            self.drive_file_id = meta.get("drive_file_id") or None
+            self.drive_version = str(meta.get("drive_version")) if meta.get("drive_version") is not None else None
+            self.cloud_sync_pending = bool(meta.get("cloud_sync_pending", False))
             self.editor.document().setModified(False)
         finally:
             self._loading = False
         self._dirty = False
 
-    def save(self, path: Optional[str] = None):
+    def save(self, path: Optional[str] = None, mark_cloud_pending: bool = True):
         target = path or self.path
         if not target:
             raise ValueError("Nejdříve zvolte název a umístění dokumentu.")
         if not target.lower().endswith(".vlcr"):
             target += ".vlcr"
         title = Path(target).stem if path else self.title
+        if self.drive_file_id and mark_cloud_pending:
+            self.cloud_sync_pending = True
         html = self.editor.document().toHtml()
-        write_vlcr_document(target, html, self.assets, title, self.created)
+        write_vlcr_document(
+            target, html, self.assets, title, self.created,
+            drive_file_id=self.drive_file_id,
+            drive_version=self.drive_version,
+            cloud_sync_pending=self.cloud_sync_pending,
+        )
         self.path = os.path.abspath(target)
         self.title = title
         if not self.created:
@@ -605,6 +634,22 @@ class DocumentTab(QWidget):
         self.add_image_bytes(bytes(buffer), width=520)
 
 
+class DriveTask(QThread):
+    """Spustí síťovou operaci mimo GUI vlákno a vrátí výsledek přes signál."""
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, function, parent=None):
+        super().__init__(parent)
+        self.function = function
+
+    def run(self):
+        try:
+            self.succeeded.emit(self.function())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 # =============================================================================
 #  HLAVNÍ APLIKACE
 # =============================================================================
@@ -617,6 +662,11 @@ class PisarWindow(QMainWindow):
         self.resize(Theme.WINDOW_DEFAULT_WIDTH, Theme.WINDOW_DEFAULT_HEIGHT)
         self.setAcceptDrops(True)
         self._building_toolbar = False
+        self._drive_workers = set()
+        self._cloud_poll_running = False
+        self._cloud_poll_timer = QTimer(self)
+        self._cloud_poll_timer.setInterval(45000)
+        self._cloud_poll_timer.timeout.connect(self._poll_cloud_documents)
 
         self._build_actions()
         self._build_menu()
@@ -625,6 +675,7 @@ class PisarWindow(QMainWindow):
         self._build_status()
         self._apply_theme()
         self._restore_window()
+        self._cloud_poll_timer.start()
 
         if initial_path:
             self.open_document(initial_path)
@@ -663,6 +714,12 @@ class PisarWindow(QMainWindow):
         self.act_image = self._make_action("Obrázek…", None, self.insert_image)
         self.act_shape = self._make_action("Tvar…", None, self.insert_shape)
         self.act_table = self._make_action("Tabulka…", None, self.insert_table)
+        self.act_drive_config = self._make_action("Nastavit Google Drive…", None, self.configure_google_drive)
+        self.act_drive_connect = self._make_action("Připojit Google Drive", None, self.connect_google_drive)
+        self.act_drive_open = self._make_action("Otevřít z Google Drive…", None, self.open_from_google_drive)
+        self.act_drive_save = self._make_action("Uložit / synchronizovat do Google Drive", None, self.save_to_google_drive)
+        self.act_drive_share = self._make_action("Sdílet aktuální dokument…", None, self.share_current_document)
+        self.act_drive_refresh = self._make_action("Zkontrolovat aktualizace z cloudu", None, self._poll_cloud_documents)
 
     # --- Menu ---------------------------------------------------------------
     def _build_menu(self):
@@ -701,6 +758,16 @@ class PisarWindow(QMainWindow):
         insert_menu.addSeparator()
         insert_menu.addAction(self.act_bullets)
         insert_menu.addAction(self.act_numbers)
+
+        cloud_menu = bar.addMenu("Cloud")
+        cloud_menu.addAction(self.act_drive_config)
+        cloud_menu.addAction(self.act_drive_connect)
+        cloud_menu.addSeparator()
+        cloud_menu.addAction(self.act_drive_open)
+        cloud_menu.addAction(self.act_drive_save)
+        cloud_menu.addAction(self.act_drive_share)
+        cloud_menu.addSeparator()
+        cloud_menu.addAction(self.act_drive_refresh)
 
         help_menu = bar.addMenu("Nápověda")
         help_menu.addAction("O aplikaci Písař", self.about)
@@ -854,7 +921,10 @@ class PisarWindow(QMainWindow):
 
     def _on_document_changed(self, tab: DocumentTab):
         if not tab._loading:
+            tab._edit_revision += 1
             self._refresh_tab_caption(tab)
+            if tab.drive_file_id:
+                self._schedule_cloud_autosave(tab)
         if tab is self.current_tab():
             self._update_word_count()
 
@@ -965,6 +1035,8 @@ class PisarWindow(QMainWindow):
             tab.save()
             self._refresh_tab_caption(tab)
             self.status_label.setText(f"Uloženo: {Path(tab.path).name}")
+            if tab.drive_file_id:
+                self._sync_tab_to_google_drive(tab, quiet=True)
         except Exception as exc:
             QMessageBox.critical(self, "Ukládání se nezdařilo", str(exc))
 
@@ -984,12 +1056,512 @@ class PisarWindow(QMainWindow):
         if not path.lower().endswith(".vlcr"):
             path += ".vlcr"
         try:
+            # Save As vytváří novou nezávislou kopii; původní cloudový soubor zůstane beze změny.
+            same_target = bool(tab.path) and os.path.normcase(os.path.abspath(tab.path)) == os.path.normcase(os.path.abspath(path))
+            if not same_target and tab.drive_file_id:
+                tab.drive_file_id = None
+                tab.drive_version = None
+                tab.cloud_sync_pending = False
             tab.save(path)
             self.settings.setValue("recent/last_directory", os.path.dirname(path))
             self._refresh_tab_caption(tab)
             self.status_label.setText(f"Uloženo: {Path(path).name}")
+            if tab.drive_file_id:
+                self._sync_tab_to_google_drive(tab, quiet=True)
         except Exception as exc:
             QMessageBox.critical(self, "Ukládání se nezdařilo", str(exc))
+
+    # --- Google Drive --------------------------------------------------------
+    def _google_drive_paths(self):
+        base = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+        if not base:
+            base = os.path.join(Path.home(), ".pisar")
+        os.makedirs(base, exist_ok=True)
+        token_path = os.path.join(base, "google_drive_token.json")
+        secrets_path = self.settings.value("google_drive/client_secrets_file", "")
+        if not secrets_path or not os.path.isfile(str(secrets_path)):
+            app_dir = _resource_directory()
+            for candidate in ("client_secret.json", "credentials.json"):
+                candidate_path = os.path.join(app_dir, candidate)
+                if os.path.isfile(candidate_path):
+                    secrets_path = candidate_path
+                    self.settings.setValue("google_drive/client_secrets_file", candidate_path)
+                    break
+        return str(secrets_path), token_path, base
+
+    def _drive_client(self) -> GoogleDriveClient:
+        secrets_path, token_path, _base = self._google_drive_paths()
+        if not secrets_path or not os.path.isfile(secrets_path):
+            raise RuntimeError("Nejprve nastavte OAuth soubor v nabídce Cloud → Nastavit Google Drive…")
+        return GoogleDriveClient(secrets_path, token_path)
+
+    def _start_drive_task(self, function, on_success, on_error=None):
+        worker = DriveTask(function, self)
+        self._drive_workers.add(worker)
+        worker.succeeded.connect(on_success)
+        if on_error:
+            worker.failed.connect(on_error)
+        else:
+            worker.failed.connect(lambda message: QMessageBox.warning(self, "Google Drive", message))
+        worker.finished.connect(lambda w=worker: self._drive_workers.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        return worker
+
+    def configure_google_drive(self, *_args, after_configure=None):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Vyberte OAuth přihlašovací soubor Google",
+            "",
+            "OAuth JSON (*.json);;Všechny soubory (*)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if not isinstance(payload, dict) or not isinstance(payload.get("installed"), dict):
+                raise ValueError(
+                    "Vybraný JSON není OAuth klient typu Desktop app. "
+                    "V Google Cloud vytvořte OAuth Client ID typu Desktop app."
+                )
+            old_secrets, token_path, _base = self._google_drive_paths()
+            if old_secrets and os.path.normcase(os.path.abspath(old_secrets)) != os.path.normcase(os.path.abspath(path)):
+                try:
+                    os.remove(token_path)
+                except OSError:
+                    pass
+            self.settings.setValue("google_drive/client_secrets_file", os.path.abspath(path))
+            self.settings.sync()
+            self.status_label.setText("Google Drive je nakonfigurován. Nyní se připojuji…" if after_configure else "Google Drive je nakonfigurován.")
+            QMessageBox.information(
+                self,
+                "Google Drive nastaven",
+                "Přihlašovací údaje byly uloženy." + (" Nyní se otevře přihlášení Google." if after_configure else " Připojení spusťte volbou Cloud → Připojit Google Drive."),
+            )
+            if after_configure:
+                self._ensure_google_connected(after_configure)
+        except Exception as exc:
+            QMessageBox.warning(self, "Neplatný OAuth soubor", str(exc))
+
+    def _ensure_google_connected(self, callback):
+        try:
+            client = self._drive_client()
+        except Exception:
+            self.configure_google_drive(after_configure=callback)
+            return
+
+        self.status_label.setText("Připojuji Google Drive…")
+
+        def connected(email):
+            self.status_label.setText(f"Google Drive: {email}")
+            callback()
+
+        def failed(message):
+            self.status_label.setText("Google Drive není připojen")
+            QMessageBox.warning(self, "Připojení Google Drive", message)
+
+        self._start_drive_task(client.authenticate, connected, failed)
+
+    def connect_google_drive(self, *_args):
+        def connected():
+            self._sync_pending_cloud_documents()
+            QMessageBox.information(
+                self, "Google Drive",
+                "Připojení je připraveno. Dokumenty můžete otevírat a synchronizovat z nabídky Cloud."
+            )
+        self._ensure_google_connected(connected)
+
+    def _sync_pending_cloud_documents(self):
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, DocumentTab) and tab.cloud_sync_pending and tab.path:
+                self._sync_tab_to_google_drive(tab, quiet=True, ensure_connected=False)
+
+    def _schedule_cloud_autosave(self, tab: DocumentTab):
+        timer = getattr(tab, "_cloud_autosave_timer", None)
+        if timer is None:
+            timer = QTimer(tab)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda t=tab: self._auto_save_cloud_tab(t))
+            tab._cloud_autosave_timer = timer
+        # Po 1,8 s nečinnosti nejprve uloží lokální soubor a pak jej odešle na Drive.
+        timer.start(1800)
+
+    def _auto_save_cloud_tab(self, tab: DocumentTab):
+        if self.tabs.indexOf(tab) < 0 or not tab.drive_file_id or not tab.path:
+            return
+        try:
+            tab.save(mark_cloud_pending=True)
+            self._refresh_tab_caption(tab)
+            self.status_label.setText(f"Lokálně uloženo · synchronizuji {Path(tab.path).name}…")
+            self._sync_tab_to_google_drive(tab, quiet=True, ensure_connected=False)
+        except Exception as exc:
+            self.status_label.setText(f"Chyba místního ukládání: {exc}")
+
+    def save_to_google_drive(self, *_args):
+        tab = self.current_tab()
+        if tab is None:
+            return
+        if not tab.path:
+            self.save_as()
+            if not tab.path:
+                return
+        self._ensure_google_connected(lambda: self._sync_tab_to_google_drive(tab, quiet=False, ensure_connected=False))
+
+    def _sync_tab_to_google_drive(self, tab: DocumentTab, quiet: bool = True, ensure_connected: bool = True):
+        if self.tabs.indexOf(tab) < 0:
+            return
+        if not tab.path:
+            if not quiet:
+                QMessageBox.information(self, "Google Drive", "Nejprve uložte dokument na disk.")
+            return
+        if tab._cloud_sync_inflight:
+            tab.cloud_sync_pending = True
+            return
+        if ensure_connected:
+            self._ensure_google_connected(
+                lambda: self._sync_tab_to_google_drive(tab, quiet=quiet, ensure_connected=False)
+            )
+            return
+
+        try:
+            # Lokální soubor je vždy uložen před synchronizací.
+            if tab.is_dirty or not os.path.isfile(tab.path):
+                tab.save(mark_cloud_pending=True)
+            elif tab.drive_file_id:
+                tab.cloud_sync_pending = True
+                tab.save(mark_cloud_pending=True)
+            else:
+                tab.save(mark_cloud_pending=False)
+
+            fd, snapshot_path = tempfile.mkstemp(prefix="pisar-cloud-upload-", suffix=".vlcr")
+            os.close(fd)
+            shutil.copy2(tab.path, snapshot_path)
+            revision_at_upload = tab._edit_revision
+            client = self._drive_client()
+            tab._cloud_sync_inflight = True
+            self.status_label.setText(f"Synchronizuji {Path(tab.path).name}…")
+
+            def upload():
+                try:
+                    return client.upload_file(
+                        snapshot_path,
+                        file_id=tab.drive_file_id,
+                        expected_version=tab.drive_version,
+                    )
+                finally:
+                    try:
+                        os.remove(snapshot_path)
+                    except OSError:
+                        pass
+
+            def uploaded(metadata):
+                tab._cloud_sync_inflight = False
+                if self.tabs.indexOf(tab) < 0:
+                    return
+                tab.drive_file_id = metadata.get("id") or tab.drive_file_id
+                tab.drive_version = str(metadata.get("version")) if metadata.get("version") is not None else tab.drive_version
+                changed_during_upload = tab._edit_revision != revision_at_upload
+                tab.cloud_sync_pending = bool(changed_during_upload)
+                try:
+                    tab.save(mark_cloud_pending=changed_during_upload)
+                except Exception as exc:
+                    self.status_label.setText(f"Cloud uložen, ale lokální metadata se nepodařilo aktualizovat: {exc}")
+                    return
+                self._refresh_tab_caption(tab)
+                if changed_during_upload:
+                    self.status_label.setText("Synchronizuji další změny…")
+                    self._sync_tab_to_google_drive(tab, quiet=True, ensure_connected=False)
+                else:
+                    self.status_label.setText(f"Synchronizováno: {Path(tab.path).name}")
+
+            def upload_failed(message):
+                tab._cloud_sync_inflight = False
+                tab.cloud_sync_pending = True
+                try:
+                    tab.save(mark_cloud_pending=True)
+                except Exception:
+                    pass
+                if message.startswith("KONFLIKT:"):
+                    tab._remote_conflict_version = "unknown"
+                    self.status_label.setText("Konflikt: na Google Drive je novější verze")
+                    QMessageBox.warning(self, "Konflikt verzí", message + "\n\nPoužijte Cloud → Zkontrolovat aktualizace z cloudu.")
+                else:
+                    self.status_label.setText("Uloženo lokálně · synchronizace čeká na připojení")
+                    if not quiet:
+                        QMessageBox.warning(self, "Synchronizace se nezdařila", message)
+
+            self._start_drive_task(upload, uploaded, upload_failed)
+        except Exception as exc:
+            tab._cloud_sync_inflight = False
+            tab.cloud_sync_pending = True
+            try:
+                tab.save(mark_cloud_pending=True)
+            except Exception:
+                pass
+            self.status_label.setText("Uloženo lokálně · synchronizace čeká")
+            if not quiet:
+                QMessageBox.warning(self, "Google Drive", str(exc))
+
+    def open_from_google_drive(self, *_args):
+        self._ensure_google_connected(self._list_google_drive_files)
+
+    def _list_google_drive_files(self):
+        client = self._drive_client()
+        self.status_label.setText("Načítám dokumenty z Google Drive…")
+
+        def listed(files):
+            if not files:
+                QMessageBox.information(self, "Google Drive", "Na Google Drive nebyly nalezeny žádné soubory .vlcr.")
+                self.status_label.setText("Na Google Drive nejsou žádné dokumenty Písaře")
+                return
+            labels = []
+            by_label = {}
+            for item in files:
+                modified = item.get("modifiedTime", "")
+                short_id = (item.get("id") or "")[:8]
+                label = f"{item.get('name', 'Dokument')}  ·  {modified[:16].replace('T', ' ')}  ·  {short_id}"
+                labels.append(label)
+                by_label[label] = item
+            selected, ok = QInputDialog.getItem(
+                self, "Otevřít z Google Drive", "Vyberte sdílený dokument:", labels, 0, False
+            )
+            if ok and selected in by_label:
+                self._download_google_drive_file(by_label[selected])
+
+        def failed(message):
+            self.status_label.setText("Načtení Google Drive se nezdařilo")
+            QMessageBox.warning(self, "Google Drive", message)
+
+        self._start_drive_task(client.list_pisar_files, listed, failed)
+
+    def _download_google_drive_file(self, metadata: dict):
+        file_id = metadata.get("id")
+        if not file_id:
+            return
+        _secrets, _token, base = self._google_drive_paths()
+        cache_dir = os.path.join(base, "cloud_cache", file_id)
+        os.makedirs(cache_dir, exist_ok=True)
+        remote_name = os.path.basename(str(metadata.get("name") or "Dokument.vlcr").replace("\\", "/"))
+        if not remote_name.lower().endswith(".vlcr"):
+            remote_name += ".vlcr"
+        destination = os.path.join(cache_dir, remote_name)
+        self.status_label.setText(f"Stahuji {remote_name}…")
+        client = self._drive_client()
+
+        def downloaded(result):
+            path = result["path"]
+            remote_meta = result["metadata"]
+            try:
+                # Ověření kontejneru před jeho zpřístupněním editoru.
+                read_vlcr_document(path)
+            except Exception as exc:
+                QMessageBox.warning(self, "Neplatný dokument", f"Soubor z Google Drive není platný .vlcr dokument:\n{exc}")
+                return
+
+            existing = None
+            for i in range(self.tabs.count()):
+                candidate = self.tabs.widget(i)
+                if isinstance(candidate, DocumentTab) and candidate.drive_file_id == file_id:
+                    existing = candidate
+                    break
+            if existing is not None:
+                self.tabs.setCurrentWidget(existing)
+                if existing.is_dirty or existing.cloud_sync_pending:
+                    QMessageBox.warning(
+                        self, "Neuložené změny",
+                        "Tento dokument je již otevřený a obsahuje místní změny. "
+                        "Aby nedošlo ke ztrátě práce, automaticky jej nepřepíšu. "
+                        "Nejprve místní změny uložte jako kopii nebo je vyřešte.",
+                    )
+                    return
+                existing_target = existing.path or path
+                if os.path.normcase(os.path.abspath(existing_target)) != os.path.normcase(os.path.abspath(path)):
+                    local_dir = os.path.dirname(os.path.abspath(existing_target)) or os.getcwd()
+                    fd, local_temp = tempfile.mkstemp(prefix=".pisar-drive-refresh-", suffix=".vlcr", dir=local_dir)
+                    os.close(fd)
+                    try:
+                        shutil.copy2(path, local_temp)
+                        os.replace(local_temp, existing_target)
+                    except Exception:
+                        try:
+                            os.remove(local_temp)
+                        except OSError:
+                            pass
+                        raise
+                existing.load(existing_target)
+                existing.drive_file_id = file_id
+                existing.drive_version = str(remote_meta.get("version")) if remote_meta.get("version") is not None else None
+                existing.cloud_sync_pending = False
+                existing.save(mark_cloud_pending=False)
+                self._refresh_tab_caption(existing)
+            else:
+                self.open_document(path)
+                for i in range(self.tabs.count()):
+                    candidate = self.tabs.widget(i)
+                    if isinstance(candidate, DocumentTab) and os.path.normcase(candidate.path or "") == os.path.normcase(path):
+                        candidate.drive_file_id = file_id
+                        candidate.drive_version = str(remote_meta.get("version")) if remote_meta.get("version") is not None else None
+                        candidate.cloud_sync_pending = False
+                        candidate.save(mark_cloud_pending=False)
+                        self._refresh_tab_caption(candidate)
+                        break
+            self.status_label.setText(f"Otevřeno z Google Drive: {remote_meta.get('name', 'dokument')}")
+
+        def failed(message):
+            self.status_label.setText("Stažení z Google Drive se nezdařilo")
+            QMessageBox.warning(self, "Google Drive", message)
+
+        self._start_drive_task(lambda: client.download_file(file_id, destination), downloaded, failed)
+
+    def share_current_document(self, *_args):
+        tab = self.current_tab()
+        if tab is None:
+            return
+        if not tab.drive_file_id:
+            QMessageBox.information(
+                self, "Sdílení dokumentu",
+                "Nejprve dokument uložte do Google Drive přes Cloud → Uložit / synchronizovat do Google Drive.",
+            )
+            return
+        if tab.is_dirty or tab.cloud_sync_pending or tab._cloud_sync_inflight:
+            QMessageBox.information(
+                self, "Sdílení dokumentu",
+                "Nejprve dokument synchronizujte do Google Drive. Potom bude druhý uživatel sdílet aktuální verzi."
+            )
+            return
+        email, ok = QInputDialog.getText(self, "Sdílet dokument", "E-mailová adresa uživatele:")
+        if not ok or not email.strip():
+            return
+        role, ok = QInputDialog.getItem(
+            self, "Oprávnění", "Uživatel bude mít oprávnění:",
+            ["Editor – může upravovat", "Čtenář – pouze prohlížení"], 0, False,
+        )
+        if not ok:
+            return
+        drive_role = "writer" if role.startswith("Editor") else "reader"
+        self._ensure_google_connected(lambda: self._share_google_drive_file(tab, email.strip(), drive_role))
+
+    def _share_google_drive_file(self, tab: DocumentTab, email: str, role: str):
+        client = self._drive_client()
+        self.status_label.setText(f"Sdílím dokument s {email}…")
+
+        def shared(metadata):
+            link = metadata.get("webViewLink") or f"https://drive.google.com/open?id={tab.drive_file_id}"
+            QApplication.clipboard().setText(link)
+            self.status_label.setText(f"Dokument sdílen s {email}")
+            QMessageBox.information(
+                self, "Dokument nasdílen",
+                f"Dokument byl nasdílen s adresou {email}.\n\nOdkaz byl zkopírován do schránky:\n{link}",
+            )
+
+        def failed(message):
+            self.status_label.setText("Sdílení se nezdařilo")
+            QMessageBox.warning(self, "Sdílení dokumentu", message)
+
+        self._start_drive_task(lambda: client.share_file(tab.drive_file_id, email, role), shared, failed)
+
+    def _poll_cloud_documents(self):
+        """Periodicky stáhne novou vzdálenou revizi, pokud místní karta nemá změny."""
+        if self._cloud_poll_running:
+            return
+        tabs = []
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, DocumentTab) and tab.drive_file_id and tab.drive_version and not tab._cloud_sync_inflight:
+                tabs.append((tab, tab.drive_file_id, tab.drive_version, tab.path))
+        if not tabs:
+            return
+        try:
+            client = self._drive_client()
+            _secrets, token_path, _base = self._google_drive_paths()
+            if not os.path.isfile(token_path):
+                return
+        except Exception:
+            return
+
+        self._cloud_poll_running = True
+
+        def poll():
+            changed = []
+            for tab, file_id, known_version, local_path in tabs:
+                remote = client.get_file_metadata(file_id)
+                remote_version = str(remote.get("version")) if remote.get("version") is not None else None
+                if remote_version and remote_version != str(known_version):
+                    if not local_path:
+                        continue
+                    local_dir = os.path.dirname(os.path.abspath(local_path)) or None
+                    fd, temp_path = tempfile.mkstemp(prefix="pisar-remote-", suffix=".vlcr", dir=local_dir)
+                    os.close(fd)
+                    try:
+                        client.download_file(file_id, temp_path)
+                        changed.append((tab, remote, temp_path))
+                    except Exception:
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                        raise
+            return changed
+
+        def polled(changed):
+            self._cloud_poll_running = False
+            for tab, remote, temp_path in changed:
+                if self.tabs.indexOf(tab) < 0:
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                    continue
+                remote_version = str(remote.get("version")) if remote.get("version") is not None else None
+                if tab._cloud_sync_inflight:
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                    continue
+                if tab.is_dirty or tab.cloud_sync_pending:
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                    if tab._remote_conflict_version != remote_version:
+                        tab._remote_conflict_version = remote_version
+                        QMessageBox.warning(
+                            self, "Novější verze v cloudu",
+                            f"Dokument „{Path(tab.path).name if tab.path else tab.title}“ změnil jiný uživatel. "
+                            "Vaše místní změny zůstaly zachovány a nebyly přepsány. "
+                            "Uložte je jako kopii, pokud je chcete zachovat, a poté dokument znovu otevřete z Google Drive.",
+                        )
+                    continue
+                try:
+                    read_vlcr_document(temp_path)
+                    if tab.path:
+                        os.replace(temp_path, tab.path)
+                        tab.load(tab.path)
+                    else:
+                        tab.load(temp_path)
+                    tab.drive_file_id = remote.get("id") or tab.drive_file_id
+                    tab.drive_version = remote_version
+                    tab.cloud_sync_pending = False
+                    tab.save(mark_cloud_pending=False)
+                    self._refresh_tab_caption(tab)
+                    if tab is self.current_tab():
+                        self._update_word_count()
+                    self.status_label.setText(f"Načtena novější cloudová verze: {remote.get('name', 'dokument')}")
+                except Exception as exc:
+                    QMessageBox.warning(self, "Aktualizace z cloudu", str(exc))
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+
+        def failed(_message):
+            self._cloud_poll_running = False
+            # Automatická kontrola neobtěžuje uživatele dialogy; další pokus proběhne za 45 s.
+
+        self._start_drive_task(poll, polled, failed)
 
     def _ask_save(self, tab: DocumentTab) -> bool:
         if not tab.is_dirty:
@@ -1006,11 +1578,14 @@ class PisarWindow(QMainWindow):
         if answer == QMessageBox.Save:
             self.tabs.setCurrentWidget(tab)
             self.save_document()
-            return not tab.is_dirty
+            return not tab.is_dirty and not tab._cloud_sync_inflight
         return True
 
     def close_tab(self, index: int):
         tab = self.tabs.widget(index)
+        if isinstance(tab, DocumentTab) and tab._cloud_sync_inflight:
+            QMessageBox.information(self, "Probíhá synchronizace", "Tuto kartu zavřete až po dokončení synchronizace.")
+            return
         if not isinstance(tab, DocumentTab) or not self._ask_save(tab):
             return
         self.tabs.removeTab(index)
@@ -1230,6 +1805,7 @@ class PisarWindow(QMainWindow):
             f"<h2>{APP_NAME}</h2><p>{APP_DESCRIPTION}</p>"
             f"<p>Verze {APP_VERSION}</p><p>Součást balíčku VLČR Kancelář.</p>"
             "<p>Dokumenty se ukládají do formátu .vlcr.</p>"
+            "<p>Cloudová synchronizace používá Google Drive API.</p>"
         )
 
     # --- Window lifecycle / drag and drop ---------------------------------
@@ -1239,6 +1815,15 @@ class PisarWindow(QMainWindow):
             self.restoreGeometry(geometry)
 
     def closeEvent(self, event):
+        running_workers = [worker for worker in self._drive_workers if worker.isRunning()]
+        if running_workers:
+            QMessageBox.information(
+                self, "Probíhá synchronizace",
+                "Písař právě komunikuje s Google Drive. Počkejte na dokončení synchronizace a poté aplikaci zavřete."
+            )
+            event.ignore()
+            return
+        self._cloud_poll_timer.stop()
         for i in range(self.tabs.count()):
             tab = self.tabs.widget(i)
             if isinstance(tab, DocumentTab) and not self._ask_save(tab):
